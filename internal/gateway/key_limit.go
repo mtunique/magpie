@@ -50,7 +50,7 @@ func keyLimited(next http.Handler) http.Handler {
 		}
 		// a realtime session is opened by a GET and spends as a chat does
 		rt := realtimeUpgrade(r)
-		if !who.Limited() || r.Method != http.MethodPost && !rt || strings.HasPrefix(r.URL.Path, "/_magpie/") || strings.HasPrefix(r.URL.Path, "/mcp/") || r.URL.Path == KeysPath {
+		if !who.Limited() || r.Method != http.MethodPost && !rt || strings.HasPrefix(r.URL.Path, "/_magpie/") || strings.HasPrefix(r.URL.Path, "/mcp/") || r.URL.Path == KeysPath || r.URL.Path == cliproxyAPICall {
 			next.ServeHTTP(w, r)
 			return
 		}
