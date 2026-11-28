@@ -113,18 +113,28 @@ A client such as T3 Code that reads a CLIProxyAPI hub can use magpie's
 gateway address directly (#7402). Make a separate key with
 `magpie gateway-key add "T3 Usage" --read-only`, then add that address and
 key as the client's CLIProxyAPI usage hub. Keep inference on its own
-gateway credential, at the same address. No subscription sign-in or
-gateway port changes. The explicit read-only key opts into the compatibility
-API; an anonymous, invalid, or full-access key is not accepted, even on
+gateway credential, at the same address and with the same effective account
+pool as the usage key. T3 associates a hub by origin, not by inference key;
+different account restrictions on the same origin cannot be distinguished
+by this protocol. No subscription sign-in or gateway port changes. The explicit read-only
+key opts into the compatibility API; an anonymous, invalid, or full-access key is not accepted, even on
 loopback.
 
 [`cliproxy_usage.go`](../../internal/gateway/cliproxy_usage.go) answers
 `GET /v0/management/auth-files` (stable account identifiers, enabled state,
 no credentials), `GET /v0/management/auth-files/models?name=<id>` (routable
 model IDs), and `POST /v0/management/api-call`. The last only accepts the exact
-method and usage URL of the named account's provider. It encodes the
-existing cached cards (`provider.CachedCards`, as used by the kept quota
-report) as Claude Code, Codex or Grok (xAI) usage. Codex reset-credit details
+method and usage URL of the named account's provider. It encodes
+the named account's cached reading (`provider.CachedSubscriptionCard`,
+using the same latest-reading selection as the kept quota report) as Claude
+Code, Codex or Grok (xAI) usage. Other accounts, wallets and remote cards
+are not assembled for each read. The account and model-route indexes are
+shared by concurrent requests through the catalog's existing short-lived
+hold and invalidation; keys are authorized anew on each request.
+Codex lists its public workspace identifier and email, not its ID token.
+The model lists follow `Provider.AccountsFor` (including the account's
+own entitlement and the older-list rule), and exclude providers kept
+for monitoring or only account switching. Codex reset-credit details
 are supplied only when the cache contains individual credits and expiries.
 The supplied URL, headers and data never cause an upstream HTTP request.
 No reset-credit redemption or other management action is implemented.
@@ -134,10 +144,17 @@ quota-scope checks as the gateway's existing quota readers. They consume
 no inference budget or concurrency slot. A held key with quotas enabled
 sees only the accounts it is allowed to read. Disabled accounts are marked
 as such, and an enabled account with no usable reading is listed but its
-usage read answers 503; its pool therefore does not look fully known to
-T3. Relative resets are anchored at the reading's time, never at the
-client's poll. The current T3 hub supports Claude, Codex and Grok; its
-former Antigravity usage reader was removed. This compatibility layer
+usage read answers 503 instead of inventing a reading. T3 may retain
+a previously successful reading. Relative resets are anchored at the reading's time, never at the
+client's poll, and elapsed windows use magpie's own reset convention in
+both live and persisted readings. A Claude scoped window also names any
+custom model ID that would otherwise not match its vendor scope. T3's
+scope matching is name-based, so overlapping/ambiguous aliases, custom
+account caps, arbitrary routing groups and non-subscription fallbacks
+cannot be represented exactly by the vendor quota protocol. This is a
+subscription usage hub, not a prediction of every possible gateway route.
+The current T3 hub supports Claude, Codex and Grok; its former Antigravity
+usage reader was removed. This compatibility layer
 does not reinstate retired subscription integrations.
 
 ## Remote magpie

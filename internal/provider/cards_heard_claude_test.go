@@ -30,6 +30,14 @@ func TestCachedCardsTellHeardClaudeLimits(t *testing.T) {
 		if len(q.Windows) == 0 || q.Error != "" || q.ReadAt == nil {
 			t.Fatalf("Claude card without the windows told: %+v", q)
 		}
+		p, err := Find("claude")
+		if err != nil {
+			t.Fatal(err)
+		}
+		direct, ok := CachedSubscriptionCard(*p, "a@example.com")
+		if !ok || len(direct.Windows) == 0 || direct.Windows[0].Used != q.Windows[0].Used || direct.Error != q.Error {
+			t.Fatalf("single-account reading differs from the card: %+v / %+v", direct, q)
+		}
 		return q.Windows[0].Used
 	}
 

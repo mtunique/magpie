@@ -1161,7 +1161,7 @@ func elapsed(ws []QuotaWindow, now time.Time) []QuotaWindow {
 	out := make([]QuotaWindow, len(ws))
 	for i, w := range ws {
 		if w.ResetsAt != nil && !now.Before(*w.ResetsAt) {
-			w.Used, w.ResetsAt = 0, nil
+			w.Used, w.ResetsAt, w.ResetSecs = 0, nil, 0
 		}
 		out[i] = w
 	}

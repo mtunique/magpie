@@ -69,6 +69,18 @@ func TestCachedCardsTellBackgroundReadings(t *testing.T) {
 		}
 		return q.Windows[0].Used
 	}
+	p, err := Find("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := func(want float64, kept bool) {
+		t.Helper()
+		got, ok := CachedSubscriptionCard(*p, "me@example.com")
+		if !ok || used(&got) != want || (got.AsOf != nil) != kept || got.Error != "" {
+			t.Fatalf("single-account cache: %+v, present=%v", got, ok)
+		}
+	}
+	direct(37, false)
 	q := cardOf(CachedCards(time.Now()), "codex", "me@example.com")
 	if used(q) != 37 || q.Name != "Codex" || q.Kind != "subscription" || q.AsOf != nil || q.Error != "" {
 		t.Fatalf("after the background read: %+v", q)
@@ -78,6 +90,7 @@ func TestCachedCardsTellBackgroundReadings(t *testing.T) {
 	loginUsageCache.m = nil
 	loginUsageCache.Unlock()
 	ForgetKeptCardsForTest()
+	direct(37, true)
 	q = cardOf(CachedCards(time.Now()), "codex", "me@example.com")
 	if used(q) != 37 || q.AsOf == nil || q.Name != "Codex" {
 		t.Fatalf("after a restart: %+v", q)
@@ -108,12 +121,22 @@ func TestCachedCardsKeepALaterPageRead(t *testing.T) {
 	subscriptionUsageCache.data = []SubscriptionQuota{{Provider: "codex", Name: "Codex", User: "me@example.com",
 		Windows: []QuotaWindow{{Name: "5h", Used: 20}}, readSeq: 6}}
 	subscriptionUsageCache.Unlock()
+	p, err := Find("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q, ok := CachedSubscriptionCard(*p, "me@example.com"); !ok || q.Windows[0].Used != 20 {
+		t.Fatalf("single-account later page read: %+v", q)
+	}
 	if q := cardOf(CachedCards(time.Now()), "codex", "me@example.com"); q == nil || q.Windows[0].Used != 20 {
 		t.Fatalf("the later page read: %+v", q)
 	}
 	subscriptionUsageCache.Lock()
 	subscriptionUsageCache.data[0].readSeq = 4
 	subscriptionUsageCache.Unlock()
+	if q, ok := CachedSubscriptionCard(*p, "me@example.com"); !ok || q.Windows[0].Used != 10 || q.Name != "Codex" {
+		t.Fatalf("single-account later background read: %+v", q)
+	}
 	if q := cardOf(CachedCards(time.Now()), "codex", "me@example.com"); q == nil || q.Windows[0].Used != 10 || q.Name != "Codex" {
 		t.Fatalf("the later background read: %+v", q)
 	}

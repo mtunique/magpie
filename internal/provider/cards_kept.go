@@ -135,28 +135,78 @@ func withAccountReadings(cards []SubscriptionQuota) []SubscriptionQuota {
 		i := slices.IndexFunc(out, func(x SubscriptionQuota) bool {
 			return x.From == "" && x.Provider == id && strings.EqualFold(x.User, l.User)
 		})
+		var before *SubscriptionQuota
 		if i >= 0 {
-			// the same reading (perLogin's) or a later one
-			if ok && q.readSeq >= out[i].readSeq {
-				q.Provider, q.Name, q.Icon, q.User = id, out[i].Name, out[i].Icon, out[i].User
+			before = &out[i]
+		}
+		if q, ok = accountReading(l, before, q, ok); ok {
+			if i >= 0 {
 				out[i] = q
-			}
-			out[i] = withHeardClaude(out[i], l)
-			continue
-		}
-		if !ok {
-			if q, ok = lastReading(id + "/" + strings.ToLower(l.User)); !ok {
-				q = SubscriptionQuota{Plan: l.Plan, Windows: []QuotaWindow{}}
+			} else {
+				out = append(out, q)
 			}
 		}
-		if q = withHeardClaude(q, l); !ok && q.readSeq == 0 {
-			continue
-		}
-		f := accountCard(l.Agent)
-		q.Provider, q.Name, q.Icon, q.User = id, f.name, f.icon, l.User
-		out = append(out, q)
 	}
 	return out
+}
+
+// accountReading is the same latest reading used by the Usage page and
+// by a single-account quota reader. A successful later Claude event wins.
+func accountReading(l Login, before *SubscriptionQuota, q SubscriptionQuota, ok bool) (SubscriptionQuota, bool) {
+	id := loginProvider(l)
+	if before != nil {
+		if ok && q.readSeq >= before.readSeq {
+			q.Provider, q.Name, q.Icon, q.User = id, before.Name, before.Icon, before.User
+		} else {
+			q = *before
+		}
+		return withHeardClaude(q, l), true
+	}
+	if !ok {
+		if q, ok = lastReading(id + "/" + strings.ToLower(l.User)); !ok {
+			q = SubscriptionQuota{Plan: l.Plan, Windows: []QuotaWindow{}}
+		}
+	}
+	if q = withHeardClaude(q, l); !ok && q.readSeq == 0 {
+		return SubscriptionQuota{}, false
+	}
+	f := accountCard(l.Agent)
+	q.Provider, q.Name, q.Icon, q.User = id, f.name, f.icon, l.User
+	return q, true
+}
+
+// CachedSubscriptionCard reads one local signed-in account's latest quota
+// from the same sources as CachedCards. It does not build other accounts,
+// query any vendor, add image lanes or merge unrelated wallets/remote cards.
+// The caller checks that user is a current, permitted account of p.
+func CachedSubscriptionCard(p Provider, user string) (SubscriptionQuota, bool) {
+	if p.Account == nil || p.Hidden || p.Off || user == "" {
+		return SubscriptionQuota{}, false
+	}
+	agent := p.Account.Agent
+	if p.IsPlugin() {
+		agent = pluginAgent(*p.Account.plugin)
+	}
+	l := Login{Agent: agent, User: user}
+	c := &subscriptionUsageCache
+	c.Lock()
+	var before *SubscriptionQuota
+	for _, q := range c.data {
+		if q.From == "" && q.Provider == p.ID && strings.EqualFold(q.User, user) && (before == nil || newerCard(q, *before)) {
+			copy := q
+			before = &copy
+		}
+	}
+	c.Unlock()
+	r := &loginUsageCache
+	r.Lock()
+	e, ok := r.m[agent+"/"+strings.ToLower(user)]
+	r.Unlock()
+	q, ok := accountReading(l, before, e.asOf(time.Now()).read, ok)
+	if ok {
+		q.Kind = "subscription"
+	}
+	return q, ok
 }
 
 // withHeardClaude is q, the card of the Claude account l, with what

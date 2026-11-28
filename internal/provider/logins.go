@@ -197,7 +197,7 @@ func loginID(l savedLogin) string {
 // for an account whose logins haven't been written since — and for an
 // agent that keeps its accounts elsewhere, made of the name always.
 func LoginID(agent, user string) string {
-	for _, l := range readLogins() {
+	for _, l := range sharedLogins() {
 		if l.Agent == agent && accountKey(l.User) == accountKey(user) {
 			return loginID(l)
 		}

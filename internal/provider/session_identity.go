@@ -94,6 +94,28 @@ func codexSessionIdentity(b []byte) (SessionIdentity, bool) {
 		UserID: cmp.Or(claimString(claims, "https://api.openai.com/auth", "chatgpt_user_id"), claimString(claims, "https://api.openai.com/auth", "user_id")), User: user}, id != "" && user != ""
 }
 
+// CodexQuotaIdentity is the public identity used to distinguish two
+// workspaces of the same email in a quota client, never an OAuth token.
+type CodexQuotaIdentity struct {
+	Email, WorkspaceID string
+}
+
+// CodexQuotaIdentities reads the already remembered sign-ins by their
+// saved account names. The caller has listed the accounts with Logins.
+func CodexQuotaIdentities() map[string]CodexQuotaIdentity {
+	out := map[string]CodexQuotaIdentity{}
+	for _, l := range sharedLogins() {
+		if l.Agent != "codex" {
+			continue
+		}
+		if id, ok := codexSessionIdentity(l.Auth); ok {
+			email, _, _ := strings.Cut(id.User, " · ")
+			out[accountKey(l.User)] = CodexQuotaIdentity{Email: email, WorkspaceID: id.AccountID}
+		}
+	}
+	return out
+}
+
 // CodexSignedInAccount is the ChatGPT account id (chatgpt-account-id)
 // Codex's auth.json is signed in to now; "" when it is signed in to none,
 // on an API key, or can't be read.

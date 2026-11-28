@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -29,13 +30,19 @@ const (
 )
 
 type cliproxyAccount struct {
-	ID        string `json:"id"`
-	AuthIndex string `json:"auth_index"`
-	Provider  string `json:"provider"`
-	Email     string `json:"email,omitempty"`
-	Disabled  bool   `json:"disabled"`
-	p         provider.Provider
+	ID        string            `json:"id"`
+	AuthIndex string            `json:"auth_index"`
+	Provider  string            `json:"provider"`
+	Email     string            `json:"email,omitempty"`
+	Disabled  bool              `json:"disabled"`
+	Identity  *cliproxyIdentity `json:"id_token,omitempty"`
+	p         *provider.Provider
 	a         provider.AccountRef
+}
+
+// Only public workspace metadata in this protocol field, never a token.
+type cliproxyIdentity struct {
+	Workspace string `json:"chatgpt_account_id"`
 }
 
 func cliproxyProvider(id string) string {
@@ -57,38 +64,120 @@ func cliproxyScope(w http.ResponseWriter, r *http.Request) (*quotaScope, bool) {
 	return scopeQuotas(w, r)
 }
 
-// cliproxyAccounts includes unrated accounts: omitting one would make a
-// client think it knows the recovery time of the whole pool. Only signed-in
-// subscription accounts, not similarly named API keys, belong to it.
-func cliproxyAccounts(scope *quotaScope) []cliproxyAccount {
-	out := []cliproxyAccount{}
-	for _, p := range provider.All() {
-		kind := cliproxyProvider(p.ID)
-		if kind == "" || p.Account == nil || !scope.provider(p.ID) {
-			continue
-		}
-		on := accountsOnNow(p)
-		for _, a := range p.AccountIDs() {
-			if a.Key || scope != nil && !scope.who.AllowsAccount(p.ID, a.ID) {
+// The catalog hold already shares builds between overlapping requests and
+// drops them on account/model/config changes. No key or permission decision
+// is cached: every request still checks the caller's current quota scope.
+type cliproxyIndex struct {
+	files      []cliproxyAccount
+	byID       map[string]cliproxyAccount
+	byProvider map[string][]cliproxyAccount
+	refs       map[string][]provider.AccountRef
+}
+
+func cliproxyAccountsIndex() cliproxyIndex {
+	return provider.Held("cliproxy-accounts", func() cliproxyIndex {
+		out := cliproxyIndex{files: []cliproxyAccount{}, byID: map[string]cliproxyAccount{}, byProvider: map[string][]cliproxyAccount{}, refs: map[string][]provider.AccountRef{}}
+		for _, p := range provider.All() {
+			kind := cliproxyProvider(p.ID)
+			if kind == "" || p.Account == nil {
 				continue
 			}
-			id := p.ID + "/" + a.ID
-			out = append(out, cliproxyAccount{
-				ID: id, AuthIndex: id, Provider: kind, Email: a.User,
-				Disabled: p.Off || !on[strings.ToLower(a.User)], p: p, a: a,
-			})
+			disabled := !p.On() || p.Hidden || p.ServesNone()
+			on := accountsOnNow(p)
+			refs := p.AccountIDs()
+			out.refs[p.ID] = refs
+			var identities map[string]provider.CodexQuotaIdentity
+			if kind == "codex" {
+				identities = provider.CodexQuotaIdentities()
+			}
+			for _, a := range refs {
+				if a.Key {
+					continue
+				}
+				id := p.ID + "/" + a.ID
+				f := cliproxyAccount{ID: id, AuthIndex: id, Provider: kind, Email: a.User,
+					Disabled: disabled || !on[strings.ToLower(a.User)], p: &p, a: a}
+				if pub, ok := identities[strings.ToLower(strings.TrimSpace(a.User))]; ok {
+					f.Email = pub.Email
+					f.Identity = &cliproxyIdentity{Workspace: pub.WorkspaceID}
+				}
+				out.files = append(out.files, f)
+				out.byID[id] = f
+				out.byProvider[p.ID] = append(out.byProvider[p.ID], f)
+			}
+		}
+		return out
+	})
+}
+
+func (a cliproxyAccount) allowed(scope *quotaScope) bool {
+	return scope.provider(a.p.ID) && (scope == nil || scope.who.AllowsAccount(a.p.ID, a.a.ID))
+}
+
+// Include unrated accounts: omitting them would make T3 think the whole
+// pool's recovery time is known. Accounts not routed are disabled.
+func cliproxyAccounts(scope *quotaScope) []cliproxyAccount {
+	out := []cliproxyAccount{}
+	for _, a := range cliproxyAccountsIndex().files {
+		if a.allowed(scope) {
+			out = append(out, a)
 		}
 	}
 	return out
 }
 
 func cliproxyAccountByID(scope *quotaScope, id string) (cliproxyAccount, bool) {
-	for _, a := range cliproxyAccounts(scope) {
-		if a.ID == id && !a.Disabled {
-			return a, true
-		}
+	a, ok := cliproxyAccountsIndex().byID[id]
+	return a, ok && !a.Disabled && a.allowed(scope)
+}
+
+type cliproxyModelList struct {
+	known  bool
+	byUser map[string][]string
+}
+
+// Derive the model pool from AccountsFor, including its unknown/stale
+// list rule, not from the provider's union of all accounts' models.
+// Share the model-to-account calculation only for identical allowed
+// account sets. Model permissions are still applied to every reply.
+func cliproxyModelRoutes(p *provider.Provider, scope *quotaScope) cliproxyModelList {
+	key := "cliproxy-models\x00" + p.ID
+	// The identity already contains expanded account restrictions. Use
+	// that exact list as the key, and derive its pool only on a cache miss.
+	scoped := scope != nil && len(scope.who.Accounts) > 0
+	if scoped {
+		key += "\x00" + strings.Join(scope.who.Accounts, "\x00")
 	}
-	return cliproxyAccount{}, false
+	return provider.Held(key, func() cliproxyModelList {
+		var excluded func(provider.AccountOn) bool
+		if scoped {
+			allowed := map[string]bool{}
+			for _, a := range cliproxyAccountsIndex().byProvider[p.ID] {
+				if !a.Disabled && a.allowed(scope) {
+					allowed[strings.ToLower(a.a.User)] = true
+				}
+			}
+			excluded = func(a provider.AccountOn) bool { return !allowed[strings.ToLower(a.Account.User)] }
+		}
+		out := cliproxyModelList{byUser: map[string][]string{}}
+		available := p.Available()
+		models := slices.Concat(available, p.ExposedOf(available))
+		out.known = len(models) > 0
+		seen := map[string]bool{}
+		noAPI := p.NoAPI()
+		for _, m := range models {
+			if seen[m.ID] || noAPI(m.ID) {
+				continue
+			}
+			seen[m.ID] = true
+			eligible, _, _ := p.AccountsFor(m.ID, excluded)
+			for _, a := range eligible {
+				user := strings.ToLower(a.Account.User)
+				out.byUser[user] = append(out.byUser[user], m.ID)
+			}
+		}
+		return out
+	})
 }
 
 func (s *Server) cliproxyAuthFiles(w http.ResponseWriter, r *http.Request) {
@@ -111,23 +200,18 @@ func (s *Server) cliproxyModels(w http.ResponseWriter, r *http.Request) {
 	type model struct {
 		ID string `json:"id"`
 	}
-	out := []model{}
-	seen := map[string]bool{}
-	noAPI := a.p.NoAPI()
-	available := a.p.Available()
-	models := slices.Concat(available, a.p.ExposedOf(available))
-	for _, m := range models {
-		if seen[m.ID] || noAPI(m.ID) || scope != nil && !modelListed(scope.who, a.p, m.ID) || !a.p.AccountServes(a.a.User, m.ID) {
-			continue
-		}
-		seen[m.ID] = true
-		out = append(out, model{m.ID}, model{a.p.ID + "/" + m.ID})
-	}
-	// A missing list is unknown, not a declaration that the account
-	// serves no models. A known list filtered to nothing really is empty.
-	if len(models) == 0 {
+	routes := cliproxyModelRoutes(a.p, scope)
+	// A missing list is unknown, not a declaration that no model is served.
+	if !routes.known {
 		writeError(w, provider.Chat, http.StatusServiceUnavailable, "account's models are not known")
 		return
+	}
+	out := []model{}
+	for _, id := range routes.byUser[strings.ToLower(a.a.User)] {
+		if scope != nil && !modelListed(scope.who, *a.p, id) {
+			continue
+		}
+		out = append(out, model{id}, model{a.p.ID + "/" + id})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"models": out})
 }
@@ -160,13 +244,15 @@ func (s *Server) cliproxyAPICall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	for _, q := range scope.cards(provider.CachedCards(now)) {
-		if q.From != "" || q.Kind != "subscription" || q.Provider != a.p.ID || !strings.EqualFold(q.User, a.a.User) || q.Error != "" {
-			continue
-		}
+	if scope != nil && len(scope.who.Accounts) > 0 {
+		scope.refs[a.p.ID] = cliproxyAccountsIndex().refs[a.p.ID]
+	}
+	if q, ok := provider.CachedSubscriptionCard(*a.p, a.a.User); ok && q.Error == "" && q.From == "" &&
+		q.Provider == a.p.ID && strings.EqualFold(q.User, a.a.User) && scope.card(q.Provider, q.User) {
 		if q.Plan == "" {
 			q.Plan = a.a.Plan
 		}
+		q = cliproxyCurrentQuota(q, now)
 		var result any
 		switch req.URL {
 		case cliproxyCodexUsage:
@@ -174,7 +260,7 @@ func (s *Server) cliproxyAPICall(w http.ResponseWriter, r *http.Request) {
 		case cliproxyCodexCredits:
 			result = cliproxyCredits(q.Resets, now)
 		case cliproxyClaudeUsage:
-			result = cliproxyClaude(q)
+			result = cliproxyClaude(q, a.p.ModelIDs())
 		case cliproxyGrokUsage:
 			result = cliproxyGrok(q)
 		}
@@ -185,7 +271,6 @@ func (s *Server) cliproxyAPICall(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		break
 	}
 	writeError(w, provider.Chat, http.StatusServiceUnavailable, "no cached quota reading for this account")
 }
@@ -226,6 +311,24 @@ func cliproxyReset(q provider.SubscriptionQuota, w provider.QuotaWindow) *time.T
 		return &t
 	}
 	return nil
+}
+
+// Match Magpie's elapsed-window semantics for both kept and live cache
+// readings. An elapsed relative reset cannot be moved forward by a poll.
+func cliproxyCurrentQuota(q provider.SubscriptionQuota, now time.Time) provider.SubscriptionQuota {
+	for i, w := range q.Windows {
+		if reset := cliproxyReset(q, w); reset != nil && !reset.After(now) {
+			q.Windows = slices.Clone(q.Windows)
+			for j := i; j < len(q.Windows); j++ {
+				w := &q.Windows[j]
+				if reset := cliproxyReset(q, *w); reset != nil && !reset.After(now) {
+					w.Used, w.ResetsAt, w.ResetSecs = 0, nil, 0
+				}
+			}
+			break
+		}
+	}
+	return q
 }
 
 func cliproxyCodex(q provider.SubscriptionQuota) any {
@@ -274,7 +377,15 @@ func cliproxyCredits(r *provider.ResetCredits, now time.Time) any {
 	return map[string]any{"credits": out}
 }
 
-func cliproxyClaude(q provider.SubscriptionQuota) any {
+// T3 turns scope names and thread model ids into lowercase tokens with
+// punctuation runs replaced by underscores before comparing them.
+var cliproxyScopeSeparator = lazyre.New("[^a-z0-9]+")
+
+func cliproxyScopeToken(name string) string {
+	return cliproxyScopeSeparator.ReplaceAllString(strings.ToLower(name), "_")
+}
+
+func cliproxyClaude(q provider.SubscriptionQuota, aliases map[string]string) any {
 	out := map[string]any{}
 	limits := []map[string]any{}
 	for _, w := range q.Windows {
@@ -287,8 +398,29 @@ func cliproxyClaude(q provider.SubscriptionQuota) any {
 		}
 		reset := cliproxyReset(q, w)
 		if w.Model != "" && cliproxySpan(w) == 7*24*time.Hour {
-			limits = append(limits, map[string]any{"kind": "weekly_scoped", "percent": w.Used, "resets_at": reset,
-				"scope": map[string]any{"model": map[string]string{"display_name": w.Model}}})
+			add := func(name string) {
+				limits = append(limits, map[string]any{"kind": "weekly_scoped", "percent": w.Used, "resets_at": reset,
+					"scope": map[string]any{"model": map[string]string{"display_name": name}}})
+			}
+			add(w.Model)
+			// T3 matches a scope by a word in the thread's model name;
+			// a custom id may no longer carry its vendor's family.
+			scope := cliproxyScopeToken(w.Model)
+			var names []string
+			for alias, own := range aliases {
+				if w.Counts(own) && !strings.Contains(cliproxyScopeToken(alias), scope) {
+					names = append(names, alias)
+				}
+			}
+			slices.Sort(names)
+			seen := map[string]bool{scope: true}
+			for _, name := range names {
+				token := cliproxyScopeToken(name)
+				if !seen[token] {
+					add(name)
+					seen[token] = true
+				}
+			}
 			continue
 		}
 		if w.Model != "" || w.Pool != "" {

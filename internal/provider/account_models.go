@@ -109,13 +109,35 @@ func (p Provider) AccountIDs() []AccountRef {
 	if p.IsPlugin() {
 		agent = p.ID
 	}
-	if p.Account.User != "" {
-		out = append(out, AccountRef{ID: LoginID(agent, p.Account.User), User: p.Account.User, Plan: p.Account.Plan})
-	}
-	for _, l := range Logins(agent) {
-		if !slices.ContainsFunc(out, func(r AccountRef) bool { return accountKey(r.User) == accountKey(l.User) }) {
-			out = append(out, AccountRef{ID: LoginID(agent, l.User), User: l.User, Plan: l.Plan})
+	// Logins can remember the current sign-in. Read its stable ids once
+	// afterwards, not a copy of logins.json for every account.
+	logins := Logins(agent)
+	ids := map[string]string{}
+	for _, l := range sharedLogins() {
+		if l.Agent == agent {
+			if k := accountKey(l.User); ids[k] == "" {
+				ids[k] = loginID(l)
+			}
 		}
+	}
+	seen := map[string]bool{}
+	add := func(user, plan string) {
+		k := accountKey(user)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		id := ids[k]
+		if id == "" {
+			id = loginID(savedLogin{Agent: agent, User: user})
+		}
+		out = append(out, AccountRef{ID: id, User: user, Plan: plan})
+	}
+	if p.Account.User != "" {
+		add(p.Account.User, p.Account.Plan)
+	}
+	for _, l := range logins {
+		add(l.User, l.Plan)
 	}
 	return out
 }
